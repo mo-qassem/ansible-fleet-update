@@ -7,72 +7,114 @@
 
   vars:
     bareos_config: /etc/bareos/bareos-fd.d/client/myself.conf
+    bareos_force_restart: false
 
   tasks:
 
-    - name: Check if Bareos File Daemon is installed
-      ansible.builtin.command:
-        cmd: rpm -q --qf '%{VERSION}' bareos-filedaemon
-      register: bareos_version
+    - name: Detect Bareos installation
+      ansible.builtin.shell: |
+        if command -v bareos-fd >/dev/null 2>&1; then
+            command -v bareos-fd
+            exit 0
+        fi
+
+        for binary in \
+            /usr/sbin/bareos-fd \
+            /usr/bin/bareos-fd \
+            /usr/local/sbin/bareos-fd \
+            /usr/local/bin/bareos-fd
+        do
+            if [ -x "$binary" ]; then
+                echo "$binary"
+                exit 0
+            fi
+        done
+
+        exit 1
+      register: bareos_detection
       changed_when: false
-      failed_when: bareos_version.rc not in [0, 1]
+      failed_when: bareos_detection.rc not in [0, 1]
+
+    - name: Detect Bareos service
+      ansible.builtin.shell: |
+        # Prefer a currently active service
+        for service in \
+            bareos-fd.service \
+            bareos-filedaemon.service
+        do
+            if systemctl is-active "$service" >/dev/null 2>&1; then
+                echo "$service"
+                exit 0
+            fi
+        done
+
+        # Check installed services
+        for service in \
+            bareos-fd.service \
+            bareos-filedaemon.service
+        do
+            if systemctl show -p LoadState "$service" 2>/dev/null |
+                grep -q '^LoadState=loaded$'; then
+                echo "$service"
+                exit 0
+            fi
+        done
+
+        exit 1
+      register: bareos_service_detection
+      changed_when: false
+      failed_when: bareos_service_detection.rc not in [0, 1]
+
+    - name: Check Bareos configuration file
+      ansible.builtin.stat:
+        path: "{{ bareos_config }}"
+      register: bareos_config_file
+
+    - name: Determine whether Bareos is installed
+      ansible.builtin.set_fact:
+        bareos_installed: >-
+          {{
+            bareos_detection.rc == 0
+            or bareos_service_detection.rc == 0
+          }}
+
+    - name: Display detection results
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "Bareos installed: {{ bareos_installed }}"
+          - "Binary: {{ bareos_detection.stdout | default('') }}"
+          - "Service: {{ bareos_service_detection.stdout | default('') }}"
+          - "Configuration exists: {{ bareos_config_file.stat.exists }}"
 
     - name: Skip servers without Bareos
       ansible.builtin.debug:
-        msg: "Bareos File Daemon is not installed. Skipping."
-      when: bareos_version.rc == 1
+        msg: "Bareos is not installed. No changes required."
+      when: not bareos_installed
 
-    - name: Configure Bareos TLS
-      when: bareos_version.rc == 0
+    - name: Configure installed Bareos agents
+      when: bareos_installed
 
       block:
 
-        - name: Display installed Bareos version
-          ansible.builtin.debug:
-            msg: "Installed Bareos version: {{ bareos_version.stdout }}"
-
-        - name: Detect Bareos service name
-          ansible.builtin.shell: |
-            # First check running services
-            for service in bareos-fd.service bareos-filedaemon.service; do
-                if systemctl is-active --quiet "$service"; then
-                    echo "$service"
-                    exit 0
-                fi
-            done
-
-            # Fall back to installed systemd services
-            for service in bareos-fd.service bareos-filedaemon.service; do
-                if systemctl show -p LoadState "$service" 2>/dev/null |
-                    grep -q '^LoadState=loaded$'; then
-                    echo "$service"
-                    exit 0
-                fi
-            done
-
-            echo "No Bareos service found" >&2
-            exit 1
-          register: bareos_service_detection
-          changed_when: false
-
-        - name: Set detected service name
+        - name: Set Bareos binary and service variables
           ansible.builtin.set_fact:
+            bareos_binary: "{{ bareos_detection.stdout | trim }}"
             bareos_service: "{{ bareos_service_detection.stdout | trim }}"
 
-        - name: Display detected service
-          ansible.builtin.debug:
-            msg: "Detected service: {{ bareos_service }}"
-
-        - name: Check Bareos configuration file
-          ansible.builtin.stat:
-            path: "{{ bareos_config }}"
-          register: bareos_config_file
-
-        - name: Ensure configuration file exists
+        - name: Verify Bareos installation is complete
           ansible.builtin.assert:
             that:
+              - bareos_detection.rc == 0
+              - bareos_service_detection.rc == 0
               - bareos_config_file.stat.exists
-            fail_msg: "Bareos configuration file is missing."
+            fail_msg: >-
+              Bareos was detected, but its binary, service,
+              or configuration file is missing.
+
+        - name: Display Bareos service name
+          ansible.builtin.debug:
+            msg: "Using service: {{ bareos_service }}"
 
         - name: Update and validate Bareos configuration
           block:
@@ -88,14 +130,18 @@
 
             - name: Validate Bareos configuration
               ansible.builtin.command:
-                cmd: bareos-fd -t
+                argv:
+                  - "{{ bareos_binary }}"
+                  - "-t"
               changed_when: false
 
             - name: Restart Bareos File Daemon
               ansible.builtin.service:
                 name: "{{ bareos_service }}"
                 state: restarted
-              when: bareos_tls_change.changed
+              when:
+                - bareos_tls_change.changed or
+                  (bareos_force_restart | bool)
 
             - name: Verify Bareos service status
               ansible.builtin.command:
@@ -128,15 +174,18 @@
                 - bareos_tls_change is defined
                 - bareos_tls_change.backup is defined
 
-            - name: Report actual failure
+            - name: Report configuration failure
               ansible.builtin.fail:
-                msg: "Bareos configuration failed. Rollback attempted."
+                msg: >-
+                  Bareos configuration or service verification
+                  failed. Rollback attempted if backup was available.
 
         - name: Display final result
           ansible.builtin.debug:
             msg:
-              - "Bareos version: {{ bareos_version.stdout }}"
-              - "Service name: {{ bareos_service }}"
+              - "Host: {{ inventory_hostname }}"
+              - "Bareos binary: {{ bareos_binary }}"
+              - "Bareos service: {{ bareos_service }}"
               - "TLS Verify Peer: no"
               - "Configuration changed: {{ bareos_tls_change.changed }}"
               - "Service status: {{ bareos_service_status.stdout }}"
