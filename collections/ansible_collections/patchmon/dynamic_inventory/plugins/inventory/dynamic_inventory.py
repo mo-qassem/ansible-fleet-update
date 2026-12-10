@@ -330,8 +330,7 @@ class InventoryModule(BaseInventoryPlugin):
         managed_patchmon_groups = {
             "basic",
             "advanced",
-            "professional",
-            "exa",
+            "professional"
         }
 
         linux_count = 0
