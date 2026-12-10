@@ -5,11 +5,11 @@
   serial: 1
 
   tasks:
-    - name: Check Bareos version
-      ansible.builtin.command: bareos-fd --version
+    - name: Check installed Bareos version
+      ansible.builtin.command: rpm -q --qf '%{VERSION}' bareos-filedaemon
       register: bareos_version
       changed_when: false
-
+      
     - name: Apply temporary TLS compatibility setting
       ansible.builtin.lineinfile:
         path: /etc/bareos/bareos-fd.d/client/myself.conf
