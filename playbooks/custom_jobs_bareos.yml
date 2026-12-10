@@ -1,0 +1,33 @@
+---
+- name: Bareos TLS temporary compatibility fix
+  hosts: linux_hosts
+  become: true
+  serial: 1
+
+  tasks:
+    - name: Check Bareos version
+      ansible.builtin.command: bareos-fd --version
+      register: bareos_version
+      changed_when: false
+
+    - name: Apply temporary TLS compatibility setting
+      ansible.builtin.lineinfile:
+        path: /etc/bareos/bareos-fd.d/client/myself.conf
+        regexp: '^\s*TLS\s+Verify\s+Peer\s*='
+        insertafter: '^\s*TLS\s+Require\s*='
+        line: '    TLS Verify Peer = no'
+        backup: true
+      when: bareos_version.stdout is search('26\.')
+      notify: Restart Bareos FD
+
+  handlers:
+    - name: Validate Bareos configuration
+      ansible.builtin.command: bareos-fd -t
+      changed_when: false
+      listen: Restart Bareos FD
+
+    - name: Restart Bareos File Daemon
+      ansible.builtin.service:
+        name: bareos-filedaemon
+        state: restarted
+      listen: Restart Bareos FD
