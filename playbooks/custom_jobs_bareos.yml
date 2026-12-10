@@ -1,6 +1,6 @@
 ---
 - name: Bareos TLS temporary compatibility fix
-  hosts: linux_hosts
+  hosts: managed_hosts
   become: true
   serial: 1
 
