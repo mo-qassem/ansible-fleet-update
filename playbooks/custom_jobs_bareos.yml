@@ -31,6 +31,36 @@
           ansible.builtin.debug:
             msg: "Installed Bareos version: {{ bareos_version.stdout }}"
 
+        - name: Gather available services
+          ansible.builtin.service_facts:
+
+        - name: Detect Bareos service name
+          ansible.builtin.set_fact:
+            bareos_service: >-
+              {{
+                (
+                  [
+                    'bareos-filedaemon.service',
+                    'bareos-fd.service',
+                    'bareos-filedaemon',
+                    'bareos-fd'
+                  ]
+                  | select('in', ansible_facts.services)
+                  | list
+                  | first
+                ) | default('')
+              }}
+
+        - name: Ensure Bareos service exists
+          ansible.builtin.assert:
+            that:
+              - bareos_service | length > 0
+            fail_msg: "Bareos is installed but no File Daemon service was found."
+
+        - name: Display detected service
+          ansible.builtin.debug:
+            msg: "Detected Bareos service: {{ bareos_service }}"
+
         - name: Check Bareos configuration file
           ansible.builtin.stat:
             path: "{{ bareos_config }}"
@@ -40,38 +70,69 @@
           ansible.builtin.assert:
             that:
               - bareos_config_file.stat.exists
-            fail_msg: "Bareos is installed but the configuration file is missing."
+            fail_msg: "Bareos configuration file is missing."
 
-        - name: Apply TLS Verify Peer configuration
-          ansible.builtin.lineinfile:
-            path: "{{ bareos_config }}"
-            regexp: '(?i)^\s*TLS\s+Verify\s+Peer\s*='
-            insertafter: '(?i)^\s*TLS\s+Require\s*='
-            line: '    TLS Verify Peer = no'
-            backup: true
-          register: bareos_tls_change
+        - name: Update and validate Bareos configuration
+          block:
 
-        - name: Validate Bareos configuration
-          ansible.builtin.command:
-            cmd: bareos-fd -t
-          changed_when: false
+            - name: Apply TLS Verify Peer configuration
+              ansible.builtin.lineinfile:
+                path: "{{ bareos_config }}"
+                regexp: '(?i)^\s*TLS\s+Verify\s+Peer\s*='
+                insertafter: '(?i)^\s*TLS\s+Require\s*='
+                line: '    TLS Verify Peer = no'
+                backup: true
+              register: bareos_tls_change
 
-        - name: Restart Bareos File Daemon if configuration changed
-          ansible.builtin.service:
-            name: bareos-filedaemon
-            state: restarted
-          when: bareos_tls_change.changed
+            - name: Validate Bareos configuration
+              ansible.builtin.command:
+                cmd: bareos-fd -t
+              changed_when: false
 
-        - name: Verify Bareos service status
-          ansible.builtin.command:
-            cmd: systemctl is-active bareos-filedaemon
-          register: bareos_service_status
-          changed_when: false
+            - name: Restart Bareos File Daemon
+              ansible.builtin.service:
+                name: "{{ bareos_service }}"
+                state: restarted
+              when: bareos_tls_change.changed
+
+            - name: Verify Bareos service is running
+              ansible.builtin.service_facts:
+
+            - name: Confirm Bareos service status
+              ansible.builtin.assert:
+                that:
+                  - ansible_facts.services[bareos_service].state == 'running'
+                fail_msg: "Bareos File Daemon is not running."
+
+          rescue:
+
+            - name: Restore original configuration
+              ansible.builtin.copy:
+                src: "{{ bareos_tls_change.backup }}"
+                dest: "{{ bareos_config }}"
+                remote_src: true
+                mode: preserve
+              when:
+                - bareos_tls_change is defined
+                - bareos_tls_change.backup is defined
+
+            - name: Restart Bareos after rollback
+              ansible.builtin.service:
+                name: "{{ bareos_service }}"
+                state: restarted
+              when:
+                - bareos_tls_change is defined
+                - bareos_tls_change.backup is defined
+
+            - name: Report configuration failure
+              ansible.builtin.fail:
+                msg: "Bareos configuration update failed. Rollback attempted where a backup was available."
 
         - name: Display final result
           ansible.builtin.debug:
             msg:
               - "Bareos version: {{ bareos_version.stdout }}"
+              - "Service name: {{ bareos_service }}"
               - "TLS Verify Peer: no"
               - "Configuration changed: {{ bareos_tls_change.changed }}"
-              - "Service status: {{ bareos_service_status.stdout }}"
+              - "Service status: Running"
