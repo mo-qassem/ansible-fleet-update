@@ -31,35 +31,26 @@
           ansible.builtin.debug:
             msg: "Installed Bareos version: {{ bareos_version.stdout }}"
 
-        - name: Gather available services
-          ansible.builtin.service_facts:
+        - name: Detect Bareos systemd service
+          ansible.builtin.shell: |
+            for service in bareos-fd.service bareos-filedaemon.service; do
+                if [ "$(systemctl show "$service" \
+                    --property=LoadState --value 2>/dev/null)" = "loaded" ]; then
+                    echo "$service"
+                    exit 0
+                fi
+            done
+            exit 1
+          register: bareos_service_detection
+          changed_when: false
 
-        - name: Detect Bareos service name
+        - name: Set detected service name
           ansible.builtin.set_fact:
-            bareos_service: >-
-              {{
-                (
-                  [
-                    'bareos-filedaemon.service',
-                    'bareos-fd.service',
-                    'bareos-filedaemon',
-                    'bareos-fd'
-                  ]
-                  | select('in', ansible_facts.services)
-                  | list
-                  | first
-                ) | default('')
-              }}
-
-        - name: Ensure Bareos service exists
-          ansible.builtin.assert:
-            that:
-              - bareos_service | length > 0
-            fail_msg: "Bareos is installed but no File Daemon service was found."
+            bareos_service: "{{ bareos_service_detection.stdout | trim }}"
 
         - name: Display detected service
           ansible.builtin.debug:
-            msg: "Detected Bareos service: {{ bareos_service }}"
+            msg: "Detected service: {{ bareos_service }}"
 
         - name: Check Bareos configuration file
           ansible.builtin.stat:
@@ -90,19 +81,21 @@
               changed_when: false
 
             - name: Restart Bareos File Daemon
-              ansible.builtin.service:
+              ansible.builtin.systemd:
                 name: "{{ bareos_service }}"
                 state: restarted
               when: bareos_tls_change.changed
 
-            - name: Verify Bareos service is running
-              ansible.builtin.service_facts:
-
-            - name: Confirm Bareos service status
-              ansible.builtin.assert:
-                that:
-                  - ansible_facts.services[bareos_service].state == 'running'
-                fail_msg: "Bareos File Daemon is not running."
+            - name: Verify actual Bareos service status
+              ansible.builtin.command:
+                cmd: "systemctl is-active {{ bareos_service }}"
+              register: bareos_service_status
+              changed_when: false
+              until:
+                - bareos_service_status.rc == 0
+                - bareos_service_status.stdout | trim == 'active'
+              retries: 5
+              delay: 3
 
           rescue:
 
@@ -117,16 +110,16 @@
                 - bareos_tls_change.backup is defined
 
             - name: Restart Bareos after rollback
-              ansible.builtin.service:
+              ansible.builtin.systemd:
                 name: "{{ bareos_service }}"
                 state: restarted
               when:
                 - bareos_tls_change is defined
                 - bareos_tls_change.backup is defined
 
-            - name: Report configuration failure
+            - name: Report actual failure
               ansible.builtin.fail:
-                msg: "Bareos configuration update failed. Rollback attempted where a backup was available."
+                msg: "Bareos configuration failed. Rollback attempted."
 
         - name: Display final result
           ansible.builtin.debug:
@@ -135,4 +128,4 @@
               - "Service name: {{ bareos_service }}"
               - "TLS Verify Peer: no"
               - "Configuration changed: {{ bareos_tls_change.changed }}"
-              - "Service status: Running"
+              - "Service status: {{ bareos_service_status.stdout }}"
