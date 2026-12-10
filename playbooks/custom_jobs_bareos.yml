@@ -1,6 +1,6 @@
 ---
 - name: Bareos TLS compatibility configuration
-  hosts: managed_hosts
+  hosts: linux_hosts
   become: true
   gather_facts: false
   serial: 1
