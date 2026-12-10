@@ -1,33 +1,77 @@
 ---
-- name: Bareos TLS temporary compatibility fix
+- name: Bareos TLS compatibility configuration
   hosts: managed_hosts
   become: true
+  gather_facts: false
   serial: 1
 
+  vars:
+    bareos_config: /etc/bareos/bareos-fd.d/client/myself.conf
+
   tasks:
-    - name: Check installed Bareos version
-      ansible.builtin.command: rpm -q --qf '%{VERSION}' bareos-filedaemon
+
+    - name: Check if Bareos File Daemon is installed
+      ansible.builtin.command:
+        cmd: rpm -q --qf '%{VERSION}' bareos-filedaemon
       register: bareos_version
       changed_when: false
-      
-    - name: Apply temporary TLS compatibility setting
-      ansible.builtin.lineinfile:
-        path: /etc/bareos/bareos-fd.d/client/myself.conf
-        regexp: '^\s*TLS\s+Verify\s+Peer\s*='
-        insertafter: '^\s*TLS\s+Require\s*='
-        line: '    TLS Verify Peer = no'
-        backup: true
-      when: bareos_version.stdout is search('26\.')
-      notify: Restart Bareos FD
+      failed_when: bareos_version.rc not in [0, 1]
 
-  handlers:
-    - name: Validate Bareos configuration
-      ansible.builtin.command: bareos-fd -t
-      changed_when: false
-      listen: Restart Bareos FD
+    - name: Skip servers without Bareos
+      ansible.builtin.debug:
+        msg: "Bareos File Daemon is not installed. Skipping."
+      when: bareos_version.rc == 1
 
-    - name: Restart Bareos File Daemon
-      ansible.builtin.service:
-        name: bareos-filedaemon
-        state: restarted
-      listen: Restart Bareos FD
+    - name: Configure Bareos TLS
+      when: bareos_version.rc == 0
+
+      block:
+
+        - name: Display installed Bareos version
+          ansible.builtin.debug:
+            msg: "Installed Bareos version: {{ bareos_version.stdout }}"
+
+        - name: Check Bareos configuration file
+          ansible.builtin.stat:
+            path: "{{ bareos_config }}"
+          register: bareos_config_file
+
+        - name: Ensure configuration file exists
+          ansible.builtin.assert:
+            that:
+              - bareos_config_file.stat.exists
+            fail_msg: "Bareos is installed but the configuration file is missing."
+
+        - name: Apply TLS Verify Peer configuration
+          ansible.builtin.lineinfile:
+            path: "{{ bareos_config }}"
+            regexp: '(?i)^\s*TLS\s+Verify\s+Peer\s*='
+            insertafter: '(?i)^\s*TLS\s+Require\s*='
+            line: '    TLS Verify Peer = no'
+            backup: true
+          register: bareos_tls_change
+
+        - name: Validate Bareos configuration
+          ansible.builtin.command:
+            cmd: bareos-fd -t
+          changed_when: false
+
+        - name: Restart Bareos File Daemon if configuration changed
+          ansible.builtin.service:
+            name: bareos-filedaemon
+            state: restarted
+          when: bareos_tls_change.changed
+
+        - name: Verify Bareos service status
+          ansible.builtin.command:
+            cmd: systemctl is-active bareos-filedaemon
+          register: bareos_service_status
+          changed_when: false
+
+        - name: Display final result
+          ansible.builtin.debug:
+            msg:
+              - "Bareos version: {{ bareos_version.stdout }}"
+              - "TLS Verify Peer: no"
+              - "Configuration changed: {{ bareos_tls_change.changed }}"
+              - "Service status: {{ bareos_service_status.stdout }}"
