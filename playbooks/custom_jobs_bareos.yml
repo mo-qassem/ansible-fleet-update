@@ -1,6 +1,6 @@
 ---
 - name: Bareos TLS compatibility configuration
-  hosts: linux_hosts
+  hosts: managed_hosts
   become: true
   gather_facts: false
   serial: 1
@@ -124,7 +124,7 @@
                 path: "{{ bareos_config }}"
                 regexp: '(?i)^\s*TLS\s+Verify\s+Peer\s*='
                 insertafter: '(?i)^\s*TLS\s+Require\s*='
-                line: '    TLS Verify Peer = no'
+                line: '        TLS Verify Peer = no'
                 backup: true
               register: bareos_tls_change
 
